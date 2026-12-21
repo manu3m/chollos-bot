@@ -53,6 +53,14 @@
   }
   .chip[aria-pressed="true"] { background: var(--boton); color: var(--boton-texto); border-color: var(--boton); }
   .chip:focus-visible, .tarjeta:focus-visible { outline: 3px solid var(--pegatina); outline-offset: 2px; }
+  .buscador { margin: 0 0 10px; }
+  .buscador input {
+    width: 100%; font: inherit; font-size: 16px; color: var(--texto);
+    background: transparent; border: 1px solid var(--linea); border-radius: 999px;
+    padding: 9px 15px; outline: none; -webkit-appearance: none; appearance: none;
+  }
+  .buscador input:focus { border-color: var(--texto); }
+  .buscador input::placeholder { color: var(--suave); }
   .orden { margin-top: 8px; font-size: 13px; color: var(--suave); }
   .orden button { background: none; border: 0; padding: 2px 0; margin-right: 14px; font: inherit; color: var(--suave); cursor: pointer; }
   .orden button[aria-pressed="true"] { color: var(--texto); font-weight: 600; text-decoration: underline; text-underline-offset: 4px; }
@@ -87,15 +95,38 @@
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   .vacio { padding: 40px 10px; text-align: center; color: var(--suave); }
+  .acciones { display: flex; align-items: center; gap: 4px; margin-top: 5px; }
+  .cuando { color: var(--suave); font-size: 12px; flex: 1; }
+  .icono {
+    border: 1px solid var(--linea); background: transparent; color: var(--texto);
+    border-radius: 999px; width: 30px; height: 30px; font-size: 14px; cursor: pointer;
+    display: grid; place-items: center; padding: 0;
+  }
+  .icono.fav[aria-pressed="true"] { color: var(--chollazo); border-color: var(--chollazo); }
+  .mas { display: block; margin: 16px auto 0; }
+  .cabecera-flex { display: flex; align-items: baseline; gap: 10px; }
+  .cabecera-flex h1 { flex: 1; }
   .vacio button { margin-top: 12px; }
   @media (prefers-reduced-motion: reduce) { .tarjeta:active .foto { transform: none; } }
 </style>
 </head>
 <body>
 <header>
-  <h1>Ofertas de Amazon</h1>
+  <div class="cabecera-flex"><h1>Ofertas de Amazon</h1>
+  <button class="chip" type="button" id="actualizar" title="Volver a cargar las ofertas">↻ Actualizar</button></div>
   <p id="estado">Cargando ofertas…</p>
+  <div class="buscador">
+    <input id="buscador" type="search" enterkeyhint="search" autocomplete="off"
+           placeholder="Buscar: lego, funko, nike…" aria-label="Buscar ofertas por palabra">
+  </div>
   <div class="filas" id="categorias" role="toolbar" aria-label="Departamentos"></div>
+  <div class="filas" id="filtros" role="toolbar" aria-label="Filtros rápidos" style="margin-top:2px">
+    <button type="button" class="chip" data-filtro="desc" data-valor="0" aria-pressed="true">Sin mínimo</button>
+    <button type="button" class="chip" data-filtro="desc" data-valor="50" aria-pressed="false">−50% o más</button>
+    <button type="button" class="chip" data-filtro="desc" data-valor="70" aria-pressed="false">−70% o más</button>
+    <button type="button" class="chip" data-filtro="desc" data-valor="90" aria-pressed="false">−90% o más</button>
+    <button type="button" class="chip" data-filtro="favs" aria-pressed="false">♥ Favoritos</button>
+  </div>
   <div class="orden" role="group" aria-label="Ordenar">
     <button type="button" data-orden="descuento" aria-pressed="true">Más descuento</button>
     <button type="button" data-orden="nuevas" aria-pressed="false">Más nuevas</button>
@@ -124,7 +155,21 @@ if (tg) {
 
 const parametros = new URLSearchParams(location.search);
 const preferidas = (parametros.get("cats") || "").split(",").filter(Boolean);
-let datos = [], categoria = "Todas", orden = "descuento";
+let datos = [], categoria = "Todas", orden = "descuento", busqueda = "", estadoBase = "";
+let descMin = 0, soloFavs = false, visibles = 40;
+let favoritos = new Set();
+try { favoritos = new Set(JSON.parse(localStorage.getItem("favoritos") || "[]")); } catch (e) {}
+function guardarFavs() {
+  try { localStorage.setItem("favoritos", JSON.stringify([...favoritos])); } catch (e) {}
+}
+
+function normalizar(s) {
+  return (s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function coincide(o, palabras) {
+  const texto = normalizar(o.t + " " + o.c);
+  return palabras.every(pal => texto.includes(pal));
+}
 
 function euros(v) {
   if (v === 0) return "Gratis";
@@ -176,8 +221,12 @@ function pintarCategorias() {
 }
 
 function pintar() {
-  let lista = datos.filter(o => categoria === "Todas" ? true
-    : categoria === "Mis departamentos" ? preferidas.includes(o.c) : o.c === categoria);
+  const palabras = normalizar(busqueda).split(/\s+/).filter(Boolean);
+  let lista = datos.filter(o => (categoria === "Todas" ? true
+    : categoria === "Mis departamentos" ? preferidas.includes(o.c) : o.c === categoria)
+    && (!palabras.length || coincide(o, palabras))
+    && (o.d ?? 0) >= descMin
+    && (!soloFavs || favoritos.has(o.id)));
   const clave = {
     descuento: (a, b) => (b.d ?? -1) - (a.d ?? -1),
     nuevas: (a, b) => b.f - a.f,
@@ -186,10 +235,21 @@ function pintar() {
   lista = lista.slice().sort(clave);
   const muro = document.getElementById("muro");
   muro.innerHTML = "";
+  const estado = document.getElementById("estado");
+  if (palabras.length) {
+    estado.textContent = `${lista.length} resultado${lista.length === 1 ? "" : "s"} para «${busqueda}».`;
+  } else if (estadoBase) {
+    estado.textContent = estadoBase;
+  }
   if (!lista.length) {
-    muro.innerHTML = `<p class="vacio" style="grid-column:1/-1">No hay ofertas en este departamento ahora mismo. Prueba con «Todas».</p>`;
+    muro.innerHTML = palabras.length
+      ? `<div class="vacio" style="grid-column:1/-1">Sin ofertas de «${busqueda.replace(/[<>&"]/g, "")}» ahora mismo.<br>
+         <button class="chip" type="button" onclick="limpiarBusqueda()">Borrar la búsqueda</button></div>`
+      : `<p class="vacio" style="grid-column:1/-1">${soloFavs ? "Todavía no tienes favoritos con estos filtros. Toca el ♡ de una oferta para guardarla." : "No hay ofertas con estos filtros ahora mismo. Prueba con «Todas» y sin mínimo de descuento."}</p>`;
     return;
   }
+  const total = lista.length;
+  lista = lista.slice(0, visibles);
   const frag = document.createDocumentFragment();
   lista.forEach(o => {
     const a = document.createElement("a");
@@ -203,11 +263,54 @@ function pintar() {
       ? `<span class="pegatina${o.d >= 95 ? " fuego" : ""}">-${Math.round(o.d)}%</span>` : "";
     a.innerHTML = `<div class="foto">${foto}</div>${pegatina}`
       + (o.p != null ? `<div class="precio">${euros(o.p)}</div>` : "")
-      + `<div class="titulo"></div>`;
+      + `<div class="titulo"></div>`
+      + `<div class="acciones"><span class="cuando">${haceCuanto(o.f)}</span>`
+      + `<button type="button" class="icono" data-accion="ver" title="Ver en Chollometro" aria-label="Ver en Chollometro">💬</button>`
+      + `<button type="button" class="icono" data-accion="compartir" title="Compartir" aria-label="Compartir oferta">↗</button>`
+      + `<button type="button" class="icono fav" data-accion="fav" aria-pressed="${favoritos.has(o.id)}" title="Guardar en favoritos" aria-label="Guardar en favoritos">${favoritos.has(o.id) ? "♥" : "♡"}</button></div>`;
     a.querySelector(".titulo").textContent = o.t;
+    a.querySelector('[data-accion="ver"]').onclick = ev => { ev.preventDefault(); ev.stopPropagation(); abrir(o.ch); };
+    a.querySelector('[data-accion="compartir"]').onclick = ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      const compartir = `https://t.me/share/url?url=${encodeURIComponent(o.u)}&text=${encodeURIComponent(o.t)}`;
+      if (tg && tg.openTelegramLink) tg.openTelegramLink(compartir); else window.open(compartir, "_blank");
+    };
+    a.querySelector('[data-accion="fav"]').onclick = ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      favoritos.has(o.id) ? favoritos.delete(o.id) : favoritos.add(o.id);
+      guardarFavs(); pintar();
+    };
     frag.appendChild(a);
   });
   muro.appendChild(frag);
+  if (total > visibles) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "chip mas";
+    b.textContent = `Ver más (${total - visibles} quedan)`;
+    b.onclick = () => { visibles += 40; pintar(); };
+    muro.appendChild(b);
+  }
+}
+
+document.querySelectorAll("#filtros .chip").forEach(b => b.onclick = () => {
+  if (b.dataset.filtro === "desc") {
+    descMin = Number(b.dataset.valor);
+    document.querySelectorAll('#filtros [data-filtro="desc"]')
+      .forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  } else {
+    soloFavs = !soloFavs;
+    b.setAttribute("aria-pressed", String(soloFavs));
+  }
+  visibles = 40; pintar();
+});
+document.getElementById("actualizar").onclick = () => iniciar();
+
+const campo = document.getElementById("buscador");
+const qInicial = parametros.get("q") || "";
+if (qInicial) { campo.value = qInicial; busqueda = qInicial; }
+campo.addEventListener("input", () => { busqueda = campo.value.trim(); visibles = 40; pintar(); });
+function limpiarBusqueda() {
+  campo.value = ""; busqueda = ""; pintar(); campo.focus();
 }
 
 document.querySelectorAll(".orden button").forEach(b => b.onclick = () => {
@@ -216,18 +319,22 @@ document.querySelectorAll(".orden button").forEach(b => b.onclick = () => {
   pintar();
 });
 
-cargar().then(j => {
-  datos = j.ofertas || [];
-  if (preferidas.length && datos.some(o => preferidas.includes(o.c))) categoria = "Mis departamentos";
-  document.getElementById("estado").textContent =
-    `${datos.length} productos, actualizado ${haceCuanto(j.actualizado)}. Toca uno para abrirlo en Amazon.`;
-  pintarCategorias(); pintar();
-}).catch(() => {
-  document.getElementById("estado").textContent = "No se han podido cargar las ofertas.";
-  document.getElementById("muro").innerHTML =
-    `<div class="vacio" style="grid-column:1/-1">Comprueba tu conexión y vuelve a intentarlo.<br>
-     <button class="chip" type="button" onclick="location.reload()">Reintentar</button></div>`;
-});
+function iniciar() {
+  document.getElementById("estado").textContent = "Cargando ofertas…";
+  cargar().then(j => {
+    datos = j.ofertas || [];
+    if (preferidas.length && datos.some(o => preferidas.includes(o.c))) categoria = "Mis departamentos";
+    estadoBase = `${datos.length} productos, actualizado ${haceCuanto(j.actualizado)}. Toca uno para abrirlo en Amazon.`;
+    document.getElementById("estado").textContent = estadoBase;
+    pintarCategorias(); pintar();
+  }).catch(() => {
+    document.getElementById("estado").textContent = "No se han podido cargar las ofertas.";
+    document.getElementById("muro").innerHTML =
+      `<div class="vacio" style="grid-column:1/-1">Comprueba tu conexión y vuelve a intentarlo.<br>
+       <button class="chip" type="button" onclick="iniciar()">Reintentar</button></div>`;
+  });
+}
+iniciar();
 </script>
 </body>
 </html>
