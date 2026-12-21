@@ -3020,10 +3020,12 @@
 },
 "chollazos": true,
 "umbral": 80.0,
-"apps_ios": true
+"apps_ios": true,
+"silencio": true,
+"resumen": true
 },
 "tg_offset": 253496506,
-"version": 10,
+"version": 11,
 "seguidos": {
 "B0943ZY29Z": {
 "titulo": "POP! The Goonies 1070 - Marca Special Edition",
