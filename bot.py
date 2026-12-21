@@ -57,11 +57,12 @@ CATEGORIAS = [
     ("Coches y motos", "Coches y motos"),
     ("Otras", "Otras"),
 ]
-VERSION = 9
+VERSION = 10
 MURO = Path(__file__).with_name("ofertas.json")   # datos del muro de ofertas (página web)
 MURO_HORAS = 48
 MURO_MAX = 150
 MAX_SEGUIDOS = 40
+MAX_VIGILADAS = 20   # palabras/frases en alerta como máximo
 REVISION_PRODUCTO = 6 * 3600   # cada cuánto se reintenta leer el precio en Amazon (suele bloquear)
 DURACION = int(os.environ.get("DURACION_MIN") or 330) * 60   # cuánto dura cada tanda
 INTERVALO = int(os.environ.get("INTERVALO_SEG") or 240)      # cada cuánto mira ofertas
@@ -80,6 +81,8 @@ AYUDA = ("🤖 <b>Comandos</b>\n"
          "/categorias – elegir departamentos, chollazos y apps iOS gratis\n"
          "/umbral 85 – cambiar el descuento mínimo de aviso\n"
          "/ofertas – muro con todas las ofertas de Amazon (con foto)\n"
+         "/buscar lego – buscar ofertas por palabra (marca, producto…)\n"
+         "/vigilar lego – que te avise cuando salga un chollo nuevo de eso\n"
          "/productos – ver y quitar los productos que sigues\n"
          "📦 Para seguir un producto, mándame su enlace de Amazon "
          "(puedes añadir un precio objetivo detrás, por ejemplo: enlace 25)\n"
@@ -496,13 +499,21 @@ def comprobar_precios(estado, maximo=6):
         d["ultimo"] = precio
         minimo = d.get("minimo")
         objetivo = d.get("objetivo")
+        aviso_fallido = False
         if objetivo:
             if precio <= objetivo and (d.get("avisado") is None or precio < d["avisado"]):
-                avisar_bajada(asin, d, minimo or precio, precio, objetivo=True)
-                d["avisado"] = precio
+                if avisar_bajada(asin, d, minimo or precio, precio, objetivo=True):
+                    d["avisado"] = precio
+                else:
+                    aviso_fallido = True
         elif minimo is not None and precio <= minimo * 0.99:
-            avisar_bajada(asin, d, minimo, precio)
-        if minimo is None or precio < minimo:
+            if not avisar_bajada(asin, d, minimo, precio):
+                aviso_fallido = True
+        if aviso_fallido:
+            # No se da por avisado ni se baja el mínimo: se reintentará en la
+            # próxima revisión en vez de perder la bajada para siempre.
+            d["revisado"] = 0
+        elif minimo is None or precio < minimo:
             d["minimo"] = precio
     if pendientes:
         print(f"Precios en Amazon: {leidos} leídos, {fallidos} bloqueados")
@@ -513,12 +524,13 @@ def avisar_bajada(asin, d, antes, ahora, objetivo=False):
     pct = f" (-{(1 - ahora / antes) * 100:.0f}%)" if antes and antes > ahora else ""
     cabecera = ("🎯 <b>¡Ha llegado a tu precio objetivo!</b>" if objetivo
                 else "📉 <b>Ha bajado de precio un producto que sigues</b>")
-    telegram("\n".join([
+    r = telegram("\n".join([
         cabecera,
         f"<b>{e(d['titulo'][:150])}</b>",
         f"💶 {euros(antes)} → <b>{euros(ahora)}</b>{pct}",
         f'👉 <a href="{enlace_amazon(asin, d["dominio"])}"><b>Abrir en Amazon</b></a>',
     ]))
+    return bool(r and r.get("ok"))
 
 
 def avisos_seguidos_en_chollometro(estado, nuevas):
@@ -571,7 +583,7 @@ def avisar_app(o, antes):
     if antes:
         lineas.append(f"💶 Antes {euros(antes)} → ahora GRATIS")
     lineas.append("<i>Las apps gratis suelen durar poco: si te interesa, descárgala ya y queda en tu cuenta para siempre.</i>")
-    enviar("\n".join(lineas), imagen_producto(o), botones_oferta(o, "📲 Abrir en la App Store"))
+    return enviar("\n".join(lineas), imagen_producto(o), botones_oferta(o, "📲 Abrir en la App Store"))
 
 
 # ------------------------------- Telegram --------------------------------
@@ -613,7 +625,8 @@ def enviar(texto, imagen=None, botones=None):
         time.sleep(1.1)
         if r and r.get("ok"):
             return r
-    return telegram(texto, disable_web_page_preview="true", **extra)
+    r = telegram(texto, disable_web_page_preview="true", **extra)
+    return r if r and r.get("ok") else None
 
 
 def imagen_producto(o):
@@ -659,10 +672,7 @@ def actualizar_muro(de_tienda, apps):
     """Mantiene ofertas.json con las ofertas de Amazon de las últimas horas para la página del muro."""
     global _muro
     if _muro is None:
-        try:
-            _muro = {o["id"]: o for o in json.loads(MURO.read_text(encoding="utf-8"))["ofertas"]}
-        except Exception:
-            _muro = {}
+        _muro = _cargar_muro()
     ahora, cambiado = time.time(), False
     for o, es_app in [(x, False) for x in de_tienda] + [(x, True) for x in apps]:
         if o["id"] in _muro:
@@ -689,8 +699,117 @@ def actualizar_muro(de_tienda, apps):
             del _muro[k]
         cambiado = True
     if cambiado or not MURO.exists():
-        MURO.write_text(json.dumps({"actualizado": int(ahora), "ofertas": list(_muro.values())},
-                                   ensure_ascii=False), encoding="utf-8")
+        _escribir_atomico(MURO, json.dumps(
+            {"actualizado": int(ahora), "ofertas": list(_muro.values())},
+            ensure_ascii=False))
+
+
+def _cargar_muro():
+    try:
+        return {o["id"]: o for o in json.loads(MURO.read_text(encoding="utf-8"))["ofertas"]}
+    except Exception:
+        return {}
+
+
+def buscar_ofertas(estado, consulta, maximo=10):
+    """Busca en las ofertas de Amazon de las últimas horas (las del muro).
+
+    Sin acentos y por palabras completas: todas las palabras de la consulta
+    deben aparecer en el título o el departamento. Ej.: /buscar lego, /buscar funko.
+    """
+    global _muro
+    if _muro is None:
+        _muro = _cargar_muro()
+    palabras = normalizar(consulta).split()
+    if not palabras:
+        telegram("Escríbelo así, por ejemplo: /buscar lego")
+        return
+    encontradas = []
+    for o in _muro.values():
+        texto = normalizar(f"{o.get('t', '')} {o.get('c', '')}")
+        if all(pal in texto for pal in palabras):
+            encontradas.append(o)
+    encontradas.sort(key=lambda o: (o.get("d") is None, -(o.get("d") or 0)))
+    if not encontradas:
+        telegram(f"🔎 No he encontrado ofertas de <b>{html.escape(consulta)}</b> "
+                 f"entre los chollos de Amazon de las últimas {MURO_HORAS} horas. "
+                 "Prueba con otra palabra o con la marca sola.\n"
+                 f"🔔 Si quieres, escribe /vigilar {html.escape(consulta)} y te aviso "
+                 "en cuanto salga un chollo nuevo de eso.")
+        return
+    telegram(f"🔎 <b>{len(encontradas)}</b> oferta(s) de <b>{html.escape(consulta)}</b> "
+             f"en Amazon (últimas {MURO_HORAS} h), de mayor a menor descuento:")
+    for o in encontradas[:maximo]:
+        desc = f"-{o['d']:.0f}% · " if o.get("d") is not None else ""
+        precio = f" · 💶 {euros(o['p'])}" if o.get("p") is not None else ""
+        botones = [{"text": "🛒 Abrir en Amazon", "url": o["u"]}]
+        if o.get("ch") and o["ch"] != o["u"]:
+            botones.append({"text": "💬 Ver en Chollometro", "url": o["ch"]})
+        enviar(f"🔥 <b>{desc}{html.escape(o['t'][:300])}</b>\n🏷️ {html.escape(o['c'])}{precio}",
+               o.get("i") or None, botones)
+    if len(encontradas) > maximo:
+        telegram(f"…y {len(encontradas) - maximo} más. Afina con otra palabra, "
+                 "por ejemplo la marca y el producto.")
+
+
+def coincide_palabra(consulta, o):
+    """True si todas las palabras de la consulta están en el título/departamento."""
+    palabras = normalizar(consulta).split()
+    texto = normalizar(f"{o.get('titulo') or o.get('t', '')} {categoria_de(o) if 'categorias' in o else o.get('c', '')}")
+    return bool(palabras) and all(pal in texto for pal in palabras)
+
+
+def texto_vigiladas(estado):
+    vigiladas = estado.get("vigiladas", [])
+    if not vigiladas:
+        return ("🔔 <b>No vigilas ninguna palabra todavía.</b>\n"
+                "Escribe /vigilar seguido de una marca o producto, por ejemplo "
+                "<i>/vigilar lego</i>, y te avisaré en cuanto salga un chollo nuevo de eso, "
+                "aunque no llegue a tu umbral ni sea de tus departamentos.")
+    lineas = [f"🔔 <b>Palabras que vigilas ({len(vigiladas)})</b>"]
+    lineas += [f"{i}. {html.escape(v)}" for i, v in enumerate(vigiladas, 1)]
+    lineas.append("\n<i>Toca ❌ para dejar de vigilar una.</i>")
+    return "\n".join(lineas)
+
+
+def teclado_vigiladas(estado):
+    filas = [[{"text": f"❌ {i}. {v[:30]}", "callback_data": f"w:{i - 1}"}]
+             for i, v in enumerate(estado.get("vigiladas", []), 1)]
+    return {"inline_keyboard": filas}
+
+
+def enviar_vigiladas(estado):
+    telegram(texto_vigiladas(estado), reply_markup=teclado_vigiladas(estado),
+             disable_web_page_preview="true")
+
+
+def vigilar_palabra(estado, consulta):
+    consulta = " ".join(consulta.split())[:60]
+    vigiladas = estado.setdefault("vigiladas", [])
+    clave = normalizar(consulta)
+    if any(normalizar(v) == clave for v in vigiladas):
+        telegram(f"🔔 Ya vigilabas <b>{html.escape(consulta)}</b>.")
+        return
+    if len(vigiladas) >= MAX_VIGILADAS:
+        telegram(f"Ya vigilas {MAX_VIGILADAS} palabras, que es el máximo. "
+                 "Quita alguna con /vigilar.")
+        return
+    vigiladas.append(consulta)
+    telegram(f"🔔 <b>Vigilando «{html.escape(consulta)}»</b>\n"
+             "Te avisaré en cuanto salga un chollo nuevo de Amazon que lo lleve "
+             "en el título, aunque no llegue a tu umbral ni sea de tus departamentos.\n"
+             "Para ver o quitar tus palabras: /vigilar")
+
+
+def avisar_oferta_palabra(o, desc, actual, categoria, palabra):
+    e = html.escape
+    cabecera = f"🔔 <b>Nuevo chollo de «{e(palabra)}»</b> en Amazon"
+    if desc is not None:
+        cabecera += f" · -{desc:.0f}%"
+    lineas = [cabecera, f"<b>{e(o['titulo'][:300])}</b>", f"🏷️ {e(nombre_corto(categoria))}"]
+    if actual is not None:
+        lineas.append(f"💶 {euros(actual)}")
+    return enviar("\n".join(lineas), imagen_producto(o), botones_oferta(o))
 
 
 def enviar_muro(estado):
@@ -723,7 +842,7 @@ def avisar_oferta(o, desc, actual, categoria, chollazo=False):
     lineas = [cabecera, f"<b>{e(o['titulo'][:300])}</b>", f"🏷️ {e(nombre_corto(categoria))}"]
     if actual is not None:
         lineas.append(f"💶 {euros(actual)}")
-    enviar("\n".join(lineas), imagen_producto(o), botones_oferta(o))
+    return enviar("\n".join(lineas), imagen_producto(o), botones_oferta(o))
 
 
 # ------------------------- Preferencias y menú ---------------------------
@@ -785,7 +904,11 @@ def resumen(p):
 
 def procesar_telegram(estado, espera=0):
     """Espera hasta "espera" segundos a que escribas o pulses algo y lo atiende al momento.
-    Devuelve True si ha cambiado algo que haya que guardar."""
+    Devuelve True si ha cambiado algo que haya que guardar.
+
+    Cada update se procesa aislado y el offset avanza ANTES de procesarlo:
+    si un update concreto falla, se registra y se sigue con el siguiente,
+    en vez de reprocesar el mismo lote en bucle para siempre."""
     p = preferencias(estado)
     if not TOKEN or not CHAT_ID:
         time.sleep(espera)
@@ -799,72 +922,101 @@ def procesar_telegram(estado, espera=0):
     if not r["result"]:
         return False
     menus = set()
+    cambios = False
     for u in r["result"]:
         offset = max(offset, u["update_id"] + 1)
-        if "callback_query" in u:
-            cq = u["callback_query"]
-            msg = cq.get("message") or {}
-            if str(msg.get("chat", {}).get("id")) != CHAT_ID:
-                continue
-            d = cq.get("data", "")
-            if d == "p":
-                tg("answerCallbackQuery", callback_query_id=cq["id"])
-                enviar_productos(estado)
-                continue
-            if d.startswith("d:"):
-                quitado = estado.get("seguidos", {}).pop(d[2:], None)
-                tg("answerCallbackQuery", callback_query_id=cq["id"],
-                   text="🗑️ Ya no lo sigo" if quitado else "Ya estaba quitado")
-                tg("editMessageText", chat_id=CHAT_ID, message_id=msg.get("message_id"),
-                   text=texto_productos(estado), parse_mode="HTML",
-                   disable_web_page_preview="true", reply_markup=teclado_productos(estado))
-                continue
-            if d.startswith("c:") and d[2:].isdigit() and int(d[2:]) < len(CATEGORIAS):
-                feed = CATEGORIAS[int(d[2:])][1]
-                p["categorias"][feed] = not p["categorias"][feed]
-            elif d == "x":
-                p["chollazos"] = not p["chollazos"]
-            elif d == "i":
-                p["apps_ios"] = not p["apps_ios"]
-            elif d in ("all", "none"):
-                for _, feed in CATEGORIAS:
-                    p["categorias"][feed] = d == "all"
-            menus.add(msg.get("message_id"))
-            tg("answerCallbackQuery", callback_query_id=cq["id"], text="✅ Cambiado")
-        elif "message" in u:
-            m = u["message"]
-            if str(m.get("chat", {}).get("id")) != CHAT_ID:
-                continue
-            texto = (m.get("text") or "").strip()
-            cmd = texto.split()[0].lower().split("@")[0] if texto else ""
-            if cmd in ("/start", "/categorias", "/menu", "/filtros"):
-                enviar_menu(p)
-            elif cmd == "/umbral":
-                partes = texto.split()
-                v = a_numero(partes[1].replace("%", "")) if len(partes) > 1 else None
-                if v and 1 <= v <= 99:
-                    p["umbral"] = v
-                    telegram(f"✅ Hecho: te avisaré desde el {v:.0f}% de descuento.")
-                else:
-                    telegram("Escríbelo así, por ejemplo: /umbral 85")
-            elif cmd == "/estado":
-                telegram(resumen(p))
-            elif cmd == "/diagnostico":
-                diagnostico(estado)
-            elif cmd == "/ofertas":
-                if re.search(r"lista|mensajes", texto, re.I):
-                    listar_ofertas(estado, todas="todas" in texto.lower())
-                else:
-                    enviar_muro(estado)
-            elif cmd in ("/productos", "/seguimiento"):
-                enviar_productos(estado)
-            elif extraer_enlace_amazon(texto):
-                seguir_producto(estado, texto)
-            elif cmd == "/seguir":
-                telegram("Mándame el enlace del producto de Amazon, por ejemplo:\n"
-                         "/seguir https://www.amazon.es/dp/B0XXXXXXX 25")
-            elif texto:
-                telegram(AYUDA)
+        estado["tg_offset"] = offset
+        try:
+            if "callback_query" in u:
+                cq = u["callback_query"]
+                msg = cq.get("message") or {}
+                if str(msg.get("chat", {}).get("id")) != CHAT_ID:
+                    continue
+                cambios = True
+                d = cq.get("data", "")
+                if d == "p":
+                    tg("answerCallbackQuery", callback_query_id=cq["id"])
+                    enviar_productos(estado)
+                    continue
+                if d.startswith("w:") and d[2:].isdigit():
+                    vigiladas = estado.get("vigiladas", [])
+                    i = int(d[2:])
+                    quitada = vigiladas.pop(i) if 0 <= i < len(vigiladas) else None
+                    tg("answerCallbackQuery", callback_query_id=cq["id"],
+                       text="🗑️ Ya no lo vigilo" if quitada else "Ya estaba quitada")
+                    tg("editMessageText", chat_id=CHAT_ID, message_id=msg.get("message_id"),
+                       text=texto_vigiladas(estado), parse_mode="HTML",
+                       disable_web_page_preview="true", reply_markup=teclado_vigiladas(estado))
+                    continue
+                if d.startswith("d:"):
+                    quitado = estado.get("seguidos", {}).pop(d[2:], None)
+                    tg("answerCallbackQuery", callback_query_id=cq["id"],
+                       text="🗑️ Ya no lo sigo" if quitado else "Ya estaba quitado")
+                    tg("editMessageText", chat_id=CHAT_ID, message_id=msg.get("message_id"),
+                       text=texto_productos(estado), parse_mode="HTML",
+                       disable_web_page_preview="true", reply_markup=teclado_productos(estado))
+                    continue
+                if d.startswith("c:") and d[2:].isdigit() and int(d[2:]) < len(CATEGORIAS):
+                    feed = CATEGORIAS[int(d[2:])][1]
+                    p["categorias"][feed] = not p["categorias"][feed]
+                elif d == "x":
+                    p["chollazos"] = not p["chollazos"]
+                elif d == "i":
+                    p["apps_ios"] = not p["apps_ios"]
+                elif d in ("all", "none"):
+                    for _, feed in CATEGORIAS:
+                        p["categorias"][feed] = d == "all"
+                menus.add(msg.get("message_id"))
+                tg("answerCallbackQuery", callback_query_id=cq["id"], text="✅ Cambiado")
+            elif "message" in u:
+                m = u["message"]
+                if str(m.get("chat", {}).get("id")) != CHAT_ID:
+                    continue
+                cambios = True
+                texto = (m.get("text") or "").strip()
+                cmd = texto.split()[0].lower().split("@")[0] if texto else ""
+                if cmd in ("/start", "/categorias", "/menu", "/filtros"):
+                    enviar_menu(p)
+                elif cmd == "/umbral":
+                    partes = texto.split()
+                    v = a_numero(partes[1].replace("%", "")) if len(partes) > 1 else None
+                    if v and 1 <= v <= 99:
+                        p["umbral"] = v
+                        telegram(f"✅ Hecho: te avisaré desde el {v:.0f}% de descuento.")
+                    else:
+                        telegram("Escríbelo así, por ejemplo: /umbral 85")
+                elif cmd == "/estado":
+                    telegram(resumen(p))
+                elif cmd == "/diagnostico":
+                    diagnostico(estado)
+                elif cmd == "/ofertas":
+                    if re.search(r"lista|mensajes", texto, re.I):
+                        listar_ofertas(estado, todas="todas" in texto.lower())
+                    else:
+                        enviar_muro(estado)
+                elif cmd in ("/productos", "/seguimiento"):
+                    enviar_productos(estado)
+                elif cmd == "/vigilar":
+                    partes = texto.split(None, 1)
+                    if len(partes) > 1:
+                        vigilar_palabra(estado, partes[1])
+                    else:
+                        enviar_vigiladas(estado)
+                elif cmd == "/buscar":
+                    partes = texto.split(None, 1)
+                    if len(partes) > 1:
+                        buscar_ofertas(estado, partes[1])
+                    else:
+                        telegram("Escríbelo así, por ejemplo: /buscar lego")
+                elif extraer_enlace_amazon(texto):
+                    seguir_producto(estado, texto)
+                elif cmd == "/seguir":
+                    telegram("Mándame el enlace del producto de Amazon, por ejemplo:\n"
+                             "/seguir https://www.amazon.es/dp/B0XXXXXXX 25")
+                elif texto:
+                    telegram(AYUDA)
+        except Exception as ex:
+            print(f"Error procesando el update {u.get('update_id')}: {ex}")
     for mid in menus:
         if mid:
             tg("editMessageText", chat_id=CHAT_ID, message_id=mid, text=texto_menu(p),
@@ -873,7 +1025,7 @@ def procesar_telegram(estado, espera=0):
         tg("setChatMenuButton", chat_id=CHAT_ID, menu_button={
             "type": "web_app", "text": "Ofertas", "web_app": {"url": url_muro(p)}})
     estado["tg_offset"] = offset
-    return True
+    return cambios
 
 
 NOVEDADES = {
@@ -899,6 +1051,10 @@ NOVEDADES = {
         "/ofertas ahora te las enseña agrupadas por departamento, con la foto de cada producto "
         "y un botón para abrirlo en Amazon. Solo salen tus departamentos marcados; "
         "para verlas todas escribe /ofertas todas."),
+    10: ("🆕 <b>Buscador y alertas por palabra</b>\n"
+         "Ahora puedes escribir /buscar lego para ver solo los chollos de eso, "
+         "y /vigilar lego para que te avise en cuanto salga un chollo nuevo de eso, "
+         "aunque no llegue a tu umbral."),
     9: ("🆕 <b>Muro de ofertas</b>\n"
         "Ahora las ofertas se ven en un muro de fotos: toca el botón <b>Ofertas</b> que tienes al lado "
         "del cuadro de escribir (o escribe /ofertas). Puedes filtrar por departamento y ordenarlas, "
@@ -920,6 +1076,8 @@ def presentar_version(estado):
         {"command": "umbral", "description": "Cambiar el descuento mínimo (ej. /umbral 85)"},
         {"command": "estado", "description": "Ver tu configuración"},
         {"command": "ofertas", "description": "Muro con las ofertas de Amazon (con foto)"},
+        {"command": "buscar", "description": "Buscar ofertas por palabra (ej. /buscar lego)"},
+        {"command": "vigilar", "description": "Avisos cuando salga un chollo de una palabra (ej. /vigilar lego)"},
         {"command": "productos", "description": "Ver y quitar los productos que sigues"},
         {"command": "diagnostico", "description": "Comprobar que todo funciona"},
     ])
@@ -936,15 +1094,40 @@ def presentar_version(estado):
 
 # -------------------------------- Estado ---------------------------------
 def cargar_estado():
-    try:
-        return json.loads(ESTADO.read_text(encoding="utf-8"))
-    except Exception:
-        return {"vistos": [], "fallando": False, "iniciado": False}
+    # Si el fichero principal está corrupto, se intenta el respaldo antes de
+    # rendirse: perder el estado borra preferencias, seguidos y el offset.
+    for ruta in (ESTADO, ESTADO.with_name(ESTADO.name + ".bak")):
+        try:
+            datos = json.loads(ruta.read_text(encoding="utf-8"))
+            if isinstance(datos, dict):
+                if ruta != ESTADO:
+                    print(f"Estado principal ilegible: recuperado desde {ruta.name}")
+                return datos
+        except Exception as ex:
+            print(f"No se pudo leer el estado ({ruta.name}): {ex}")
+    print("AVISO: estado no recuperable, se empieza de cero.")
+    return {"vistos": [], "fallando": False, "iniciado": False}
+
+
+def _escribir_atomico(ruta, texto):
+    """Escribe en un temporal de la misma carpeta y lo renombra: si el proceso
+    muere a mitad, el fichero bueno anterior queda intacto."""
+    tmp = ruta.with_name(ruta.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(texto)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, ruta)
 
 
 def guardar_estado(estado):
     estado["vistos"] = estado.get("vistos", [])[-MAX_VISTOS:]
-    ESTADO.write_text(json.dumps(estado, ensure_ascii=False, indent=0), encoding="utf-8")
+    texto = json.dumps(estado, ensure_ascii=False, indent=0)
+    _escribir_atomico(ESTADO, texto)
+    try:  # respaldo local por si el principal se corrompe en otra escritura
+        _escribir_atomico(ESTADO.with_name(ESTADO.name + ".bak"), texto)
+    except Exception as ex:
+        print("No se pudo guardar el respaldo del estado:", ex)
 
 
 # --------------------------------- Main ----------------------------------
@@ -1076,6 +1259,7 @@ def revisar_ofertas(estado):
     if estado.get("fallando"):
         telegram("✅ Vuelvo a leer ofertas con normalidad.")
         estado["fallando"] = False
+    fallidas = set()   # ids cuyo aviso no salió: no se marcan como vistas
 
     de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o)]
     apps = [o for o in ofertas if es_app_ios(o) and es_gratis(o)]
@@ -1097,23 +1281,33 @@ def revisar_ofertas(estado):
             print("Error comprobando productos seguidos en Chollometro:", ex)
         if not p["chollazos"]:
             nuevas = [o for o in nuevas if p["categorias"].get(categoria_de(o), True)]
+        vigiladas = estado.get("vigiladas", [])
         for o, d, a in analizar(nuevas):
-            if d is None:
-                continue
             cat = categoria_de(o)
-            if p["chollazos"] and d >= UMBRAL_CHOLLAZOS:
-                avisar_oferta(o, d, a, cat, chollazo=True)
-            elif p["categorias"].get(cat, True) and d >= p["umbral"]:
-                avisar_oferta(o, d, a, cat)
+            palabra = next((v for v in vigiladas if coincide_palabra(v, o)), None)
+            if d is not None and p["chollazos"] and d >= UMBRAL_CHOLLAZOS:
+                if not avisar_oferta(o, d, a, cat, chollazo=True):
+                    fallidas.add(o["id"])
+            elif d is not None and p["categorias"].get(cat, True) and d >= p["umbral"]:
+                if not avisar_oferta(o, d, a, cat):
+                    fallidas.add(o["id"])
+            elif palabra:
+                # Alerta por palabra: avisa aunque no llegue al umbral ni sea
+                # de un departamento marcado, y sin duplicar si ya salió arriba.
+                if not avisar_oferta_palabra(o, d, a, cat, palabra):
+                    fallidas.add(o["id"])
         if p["apps_ios"]:
             for o in apps:
                 if o["id"] not in vistos:
-                    avisar_app(o, precio_anterior(o))
+                    if not avisar_app(o, precio_anterior(o)):
+                        fallidas.add(o["id"])
 
     for o in ofertas:
-        if o["id"] not in vistos:
+        if o["id"] not in vistos and o["id"] not in fallidas:
             estado["vistos"].append(o["id"])
             vistos.add(o["id"])
+    if fallidas:
+        print(f"{len(fallidas)} aviso(s) no se pudieron enviar; se reintentarán.")
 
 
 # --------------------------- GitHub (estado y relanzar) -------------------
@@ -1131,6 +1325,9 @@ def git_guardar():
     git("config", "user.name", "bot-chollos")
     git("config", "user.email", "bot-chollos@users.noreply.github.com")
     git("add", "vistos.json")
+    respaldo = ESTADO.with_name(ESTADO.name + ".bak")
+    if respaldo.exists():
+        git("add", respaldo.name)   # que el respaldo también sobreviva entre tandas
     if MURO.exists():
         git("add", "ofertas.json")
     if git("diff", "--staged", "--quiet").returncode == 0:
