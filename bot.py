@@ -12,6 +12,7 @@ Las categorías y el umbral se cambian desde Telegram con /categorias y /umbral.
 Funciona en GitHub Actions como un bucle de varias horas: responde al instante en
 Telegram, revisa las ofertas cada pocos minutos y, antes de terminar, se relanza solo.
 """
+import datetime
 import html
 import json
 import os
@@ -57,8 +58,11 @@ CATEGORIAS = [
     ("Coches y motos", "Coches y motos"),
     ("Otras", "Otras"),
 ]
-VERSION = 10
+VERSION = 11
 MURO = Path(__file__).with_name("ofertas.json")   # datos del muro de ofertas (página web)
+HISTORIAL = Path(__file__).with_name("historial.json")  # ofertas de los últimos 30 días, para /buscar
+HIST_DIAS = 30
+HIST_MAX = 1000
 MURO_HORAS = 48
 MURO_MAX = 150
 MAX_SEGUIDOS = 40
@@ -83,6 +87,7 @@ AYUDA = ("🤖 <b>Comandos</b>\n"
          "/ofertas – muro con todas las ofertas de Amazon (con foto)\n"
          "/buscar lego – buscar ofertas por palabra (marca, producto…)\n"
          "/vigilar lego – que te avise cuando salga un chollo nuevo de eso\n"
+         "/excluir fundas – no avisar nunca de ofertas con esa palabra\n"
          "/productos – ver y quitar los productos que sigues\n"
          "📦 Para seguir un producto, mándame su enlace de Amazon "
          "(puedes añadir un precio objetivo detrás, por ejemplo: enlace 25)\n"
@@ -93,11 +98,28 @@ fallo_telegram = False
 
 
 # ------------------------------ Utilidades -------------------------------
+_cache_http = {}
+
+
 def descargar(url, timeout=20):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": UA, "Accept-Language": "es-ES,es;q=0.9"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="replace")
+    headers = {"User-Agent": UA, "Accept-Language": "es-ES,es;q=0.9"}
+    previo = _cache_http.get(url)
+    if previo:
+        if previo[0]:
+            headers["If-None-Match"] = previo[0]
+        if previo[1]:
+            headers["If-Modified-Since"] = previo[1]
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            cuerpo = r.read().decode("utf-8", errors="replace")
+            _cache_http[url] = (r.headers.get("ETag"),
+                                r.headers.get("Last-Modified"), cuerpo)
+            return cuerpo
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and previo:   # sin cambios: vale la copia que ya teníamos
+            return previo[2]
+        raise
 
 
 def limpiar(texto):
@@ -479,11 +501,16 @@ def enviar_productos(estado):
              disable_web_page_preview="true")
 
 
+def intervalo_revision(d):
+    """Si Amazon bloquea, cada reintento espera el doble: 6 h, 12 h, 24 h, 48 h."""
+    return REVISION_PRODUCTO * (2 ** min(d.get("fallos", 0), 3))
+
+
 def comprobar_precios(estado, maximo=6):
     """Mira el precio de los productos seguidos que toque revisar y avisa de las bajadas."""
     seguidos = estado.get("seguidos", {})
     pendientes = sorted((d.get("revisado", 0), asin) for asin, d in seguidos.items()
-                        if time.time() - d.get("revisado", 0) >= REVISION_PRODUCTO)
+                        if time.time() - d.get("revisado", 0) >= intervalo_revision(d))
     leidos = fallidos = 0
     for _, asin in pendientes[:maximo]:
         d = seguidos[asin]
@@ -493,8 +520,12 @@ def comprobar_precios(estado, maximo=6):
             d["titulo"] = titulo
         if precio is None:
             fallidos += 1
-            print("No se pudo leer", asin, "→", motivo)
+            d["fallos"] = d.get("fallos", 0) + 1
+            print("No se pudo leer", asin, "→", motivo,
+                  f"(fallo {d['fallos']}; próximo intento en "
+                  f"{intervalo_revision(d) // 3600} h)")
             continue
+        d["fallos"] = 0
         leidos += 1
         d["ultimo"] = precio
         minimo = d.get("minimo")
@@ -670,9 +701,11 @@ def url_muro(p=None):
 
 def actualizar_muro(de_tienda, apps):
     """Mantiene ofertas.json con las ofertas de Amazon de las últimas horas para la página del muro."""
-    global _muro
+    global _muro, _historial
     if _muro is None:
         _muro = _cargar_muro()
+    if _historial is None:
+        _historial = _cargar_historial()
     ahora, cambiado = time.time(), False
     for o, es_app in [(x, False) for x in de_tienda] + [(x, True) for x in apps]:
         if o["id"] in _muro:
@@ -684,12 +717,15 @@ def actualizar_muro(de_tienda, apps):
             if desc is None:
                 desc, p2 = descuento_desde_pagina(o)
                 precio = precio if precio is not None else p2
-        _muro[o["id"]] = {
+        entrada = {
             "id": o["id"], "t": o["titulo"][:200],
             "c": "Apps iOS gratis" if es_app else nombre_corto(categoria_de(o)),
             "d": desc, "p": precio, "i": imagen_producto(o) or "",
             "u": enlaces(o)[0], "ch": o["link"], "f": int(ahora),
         }
+        _muro[o["id"]] = entrada
+        if o["id"] not in _historial:
+            _historial[o["id"]] = entrada
         cambiado = True
     for k in [k for k, v in _muro.items() if v["f"] < ahora - MURO_HORAS * 3600]:
         del _muro[k]
@@ -702,6 +738,24 @@ def actualizar_muro(de_tienda, apps):
         _escribir_atomico(MURO, json.dumps(
             {"actualizado": int(ahora), "ofertas": list(_muro.values())},
             ensure_ascii=False))
+    for k in [k for k, v in _historial.items() if v["f"] < ahora - HIST_DIAS * 86400]:
+        del _historial[k]
+    if len(_historial) > HIST_MAX:
+        for k in sorted(_historial, key=lambda k: _historial[k]["f"])[:len(_historial) - HIST_MAX]:
+            del _historial[k]
+    _escribir_atomico(HISTORIAL, json.dumps(
+        {"actualizado": int(ahora), "ofertas": list(_historial.values())},
+        ensure_ascii=False))
+
+
+_historial = None
+
+
+def _cargar_historial():
+    try:
+        return {o["id"]: o for o in json.loads(HISTORIAL.read_text(encoding="utf-8"))["ofertas"]}
+    except Exception:
+        return {}
 
 
 def _cargar_muro():
@@ -717,28 +771,31 @@ def buscar_ofertas(estado, consulta, maximo=10):
     Sin acentos y por palabras completas: todas las palabras de la consulta
     deben aparecer en el título o el departamento. Ej.: /buscar lego, /buscar funko.
     """
-    global _muro
+    global _muro, _historial
+    if _historial is None:
+        _historial = _cargar_historial()
     if _muro is None:
         _muro = _cargar_muro()
+    fuente = _historial or _muro
     palabras = normalizar(consulta).split()
     if not palabras:
         telegram("Escríbelo así, por ejemplo: /buscar lego")
         return
     encontradas = []
-    for o in _muro.values():
+    for o in fuente.values():
         texto = normalizar(f"{o.get('t', '')} {o.get('c', '')}")
         if all(pal in texto for pal in palabras):
             encontradas.append(o)
     encontradas.sort(key=lambda o: (o.get("d") is None, -(o.get("d") or 0)))
     if not encontradas:
         telegram(f"🔎 No he encontrado ofertas de <b>{html.escape(consulta)}</b> "
-                 f"entre los chollos de Amazon de las últimas {MURO_HORAS} horas. "
+                 f"entre los chollos de Amazon de los últimos {HIST_DIAS} días. "
                  "Prueba con otra palabra o con la marca sola.\n"
                  f"🔔 Si quieres, escribe /vigilar {html.escape(consulta)} y te aviso "
                  "en cuanto salga un chollo nuevo de eso.")
         return
     telegram(f"🔎 <b>{len(encontradas)}</b> oferta(s) de <b>{html.escape(consulta)}</b> "
-             f"en Amazon (últimas {MURO_HORAS} h), de mayor a menor descuento:")
+             f"en Amazon (últimos {HIST_DIAS} días), de mayor a menor descuento:")
     for o in encontradas[:maximo]:
         desc = f"-{o['d']:.0f}% · " if o.get("d") is not None else ""
         precio = f" · 💶 {euros(o['p'])}" if o.get("p") is not None else ""
@@ -752,6 +809,18 @@ def buscar_ofertas(estado, consulta, maximo=10):
                  "por ejemplo la marca y el producto.")
 
 
+def vigiladas_norm(estado):
+    """Normaliza estado['vigiladas'] a [{'q': texto, 'max': precio|None}]."""
+    norm = []
+    for v in estado.get("vigiladas", []):
+        if isinstance(v, dict):
+            norm.append({"q": v.get("q", ""), "max": v.get("max")})
+        else:
+            norm.append({"q": str(v), "max": None})
+    estado["vigiladas"] = norm
+    return norm
+
+
 def coincide_palabra(consulta, o):
     """True si todas las palabras de la consulta están en el título/departamento."""
     palabras = normalizar(consulta).split()
@@ -760,21 +829,23 @@ def coincide_palabra(consulta, o):
 
 
 def texto_vigiladas(estado):
-    vigiladas = estado.get("vigiladas", [])
+    vigiladas = vigiladas_norm(estado)
     if not vigiladas:
         return ("🔔 <b>No vigilas ninguna palabra todavía.</b>\n"
                 "Escribe /vigilar seguido de una marca o producto, por ejemplo "
                 "<i>/vigilar lego</i>, y te avisaré en cuanto salga un chollo nuevo de eso, "
                 "aunque no llegue a tu umbral ni sea de tus departamentos.")
     lineas = [f"🔔 <b>Palabras que vigilas ({len(vigiladas)})</b>"]
-    lineas += [f"{i}. {html.escape(v)}" for i, v in enumerate(vigiladas, 1)]
+    lineas += [f"{i}. {html.escape(v['q'])}" +
+               (f" · máx. {euros(v['max'])}" if v.get("max") else "")
+               for i, v in enumerate(vigiladas, 1)]
     lineas.append("\n<i>Toca ❌ para dejar de vigilar una.</i>")
     return "\n".join(lineas)
 
 
 def teclado_vigiladas(estado):
-    filas = [[{"text": f"❌ {i}. {v[:30]}", "callback_data": f"w:{i - 1}"}]
-             for i, v in enumerate(estado.get("vigiladas", []), 1)]
+    filas = [[{"text": f"❌ {i}. {v['q'][:30]}", "callback_data": f"w:{i - 1}"}]
+             for i, v in enumerate(vigiladas_norm(estado), 1)]
     return {"inline_keyboard": filas}
 
 
@@ -784,18 +855,25 @@ def enviar_vigiladas(estado):
 
 
 def vigilar_palabra(estado, consulta):
+    # El último número, si lo hay, es el precio máximo: /vigilar lego 40
     consulta = " ".join(consulta.split())[:60]
-    vigiladas = estado.setdefault("vigiladas", [])
+    maximo = None
+    m = __import__("re").search(r"\s(\d+(?:[.,]\d{1,2})?)\s*€?$", consulta)
+    if m and len(consulta[:m.start()].strip()) >= 2:
+        maximo = a_numero(m.group(1))
+        consulta = consulta[:m.start()].strip()
+    vigiladas = vigiladas_norm(estado)
     clave = normalizar(consulta)
-    if any(normalizar(v) == clave for v in vigiladas):
+    if any(normalizar(v["q"]) == clave for v in vigiladas):
         telegram(f"🔔 Ya vigilabas <b>{html.escape(consulta)}</b>.")
         return
     if len(vigiladas) >= MAX_VIGILADAS:
         telegram(f"Ya vigilas {MAX_VIGILADAS} palabras, que es el máximo. "
                  "Quita alguna con /vigilar.")
         return
-    vigiladas.append(consulta)
-    telegram(f"🔔 <b>Vigilando «{html.escape(consulta)}»</b>\n"
+    vigiladas.append({"q": consulta, "max": maximo})
+    telegram(f"🔔 <b>Vigilando «{html.escape(consulta)}»</b>" +
+             (f" hasta <b>{euros(maximo)}</b>" if maximo else "") + "\n"
              "Te avisaré en cuanto salga un chollo nuevo de Amazon que lo lleve "
              "en el título, aunque no llegue a tu umbral ni sea de tus departamentos.\n"
              "Para ver o quitar tus palabras: /vigilar")
@@ -852,6 +930,8 @@ def preferencias(estado):
     for _, feed in CATEGORIAS:
         cats.setdefault(feed, True)
     p.setdefault("chollazos", True)
+    p.setdefault("silencio", True)    # sin avisos de 23:00 a 8:00 salvo chollazos
+    p.setdefault("resumen", True)     # resumen diario a las 21:00 con lo mejor del día
     p.setdefault("apps_ios", True)
     p.setdefault("umbral", DESCUENTO_MIN)
     return p
@@ -864,7 +944,9 @@ def texto_menu(p):
             "solo en los departamentos marcados.\n"
             f"💥 <b>Chollazos:</b> descuento del {UMBRAL_CHOLLAZOS:.0f}% o más, "
             "de cualquier departamento (aunque esté desmarcado).\n"
-            "📱 <b>Apps iOS gratis:</b> apps de la App Store que pasan a costar 0 €.\n\n"
+            "📱 <b>Apps iOS gratis:</b> apps de la App Store que pasan a costar 0 €.\n"
+            "🌙 <b>Silencio:</b> de 23:00 a 8:00 solo llegan los chollazos.\n"
+            "📋 <b>Resumen diario:</b> a las 21:00, lo mejor del día.\n\n"
             "<i>Los cambios se aplican al momento.</i>")
 
 
@@ -885,6 +967,10 @@ def teclado(p):
     filas.append([{"text": f"{marca} 📱 Apps iOS gratis (100%)", "callback_data": "i"}])
     filas.append([{"text": "Marcar todos", "callback_data": "all"},
                   {"text": "Desmarcar todos", "callback_data": "none"}])
+    marca = "✅" if p.get("silencio", True) else "⬜"
+    filas.append([{"text": f"{marca} 🌙 Silencio 23:00–8:00", "callback_data": "n"}])
+    marca = "✅" if p.get("resumen", True) else "⬜"
+    filas.append([{"text": f"{marca} 📋 Resumen diario 21:00", "callback_data": "s"}])
     filas.append([{"text": "📦 Mis productos seguidos", "callback_data": "p"}])
     return {"inline_keyboard": filas}
 
@@ -938,8 +1024,21 @@ def procesar_telegram(estado, espera=0):
                     tg("answerCallbackQuery", callback_query_id=cq["id"])
                     enviar_productos(estado)
                     continue
+                if d.startswith("e:") and d[2:].isdigit():
+                    excluidas = estado.get("excluidas", [])
+                    i = int(d[2:])
+                    quitada = excluidas.pop(i) if 0 <= i < len(excluidas) else None
+                    tg("answerCallbackQuery", callback_query_id=cq["id"],
+                       text="✅ Ya no está excluida" if quitada else "Ya estaba quitada")
+                    tg("editMessageText", chat_id=CHAT_ID, message_id=msg.get("message_id"),
+                       text=texto_excluidas(estado), parse_mode="HTML",
+                       disable_web_page_preview="true",
+                       reply_markup={"inline_keyboard": [
+                           [{"text": f"❌ {j}. {x[:30]}", "callback_data": f"e:{j - 1}"}]
+                           for j, x in enumerate(estado.get("excluidas", []), 1)]})
+                    continue
                 if d.startswith("w:") and d[2:].isdigit():
-                    vigiladas = estado.get("vigiladas", [])
+                    vigiladas = vigiladas_norm(estado)
                     i = int(d[2:])
                     quitada = vigiladas.pop(i) if 0 <= i < len(vigiladas) else None
                     tg("answerCallbackQuery", callback_query_id=cq["id"],
@@ -963,6 +1062,10 @@ def procesar_telegram(estado, espera=0):
                     p["chollazos"] = not p["chollazos"]
                 elif d == "i":
                     p["apps_ios"] = not p["apps_ios"]
+                elif d == "n":
+                    p["silencio"] = not p["silencio"]
+                elif d == "s":
+                    p["resumen"] = not p["resumen"]
                 elif d in ("all", "none"):
                     for _, feed in CATEGORIAS:
                         p["categorias"][feed] = d == "all"
@@ -996,6 +1099,12 @@ def procesar_telegram(estado, espera=0):
                         enviar_muro(estado)
                 elif cmd in ("/productos", "/seguimiento"):
                     enviar_productos(estado)
+                elif cmd == "/excluir":
+                    partes = texto.split(None, 1)
+                    if len(partes) > 1:
+                        excluir_palabra(estado, partes[1])
+                    else:
+                        enviar_excluidas(estado)
                 elif cmd == "/vigilar":
                     partes = texto.split(None, 1)
                     if len(partes) > 1:
@@ -1051,6 +1160,13 @@ NOVEDADES = {
         "/ofertas ahora te las enseña agrupadas por departamento, con la foto de cada producto "
         "y un botón para abrirlo en Amazon. Solo salen tus departamentos marcados; "
         "para verlas todas escribe /ofertas todas."),
+    11: ("🆕 <b>Mejoras: tope en /vigilar, /excluir y más</b>\n"
+         "• /vigilar lego 40: avísame solo si cuesta 40 € o menos.\n"
+         "• /excluir fundas: no me avises nunca de eso.\n"
+         "• /buscar ahora mira los últimos 30 días.\n"
+         "• Los chollazos del 95%+ se verifican antes de avisar, hay silencio "
+         "de 23:00 a 8:00 (salvo chollazos) y resumen diario a las 21:00. "
+         "Todo se puede apagar en /categorias."),
     10: ("🆕 <b>Buscador y alertas por palabra</b>\n"
          "Ahora puedes escribir /buscar lego para ver solo los chollos de eso, "
          "y /vigilar lego para que te avise en cuanto salga un chollo nuevo de eso, "
@@ -1078,6 +1194,7 @@ def presentar_version(estado):
         {"command": "ofertas", "description": "Muro con las ofertas de Amazon (con foto)"},
         {"command": "buscar", "description": "Buscar ofertas por palabra (ej. /buscar lego)"},
         {"command": "vigilar", "description": "Avisos cuando salga un chollo de una palabra (ej. /vigilar lego)"},
+        {"command": "excluir", "description": "No avisar de ofertas con una palabra (ej. /excluir fundas)"},
         {"command": "productos", "description": "Ver y quitar los productos que sigues"},
         {"command": "diagnostico", "description": "Comprobar que todo funciona"},
     ])
@@ -1130,6 +1247,75 @@ def guardar_estado(estado):
         print("No se pudo guardar el respaldo del estado:", ex)
 
 
+# --------------------- Hora, silencio, resumen y chollazos ----------------
+try:
+    from zoneinfo import ZoneInfo
+    _TZ = ZoneInfo("Europe/Madrid")
+except Exception:
+    _TZ = None
+
+
+def ahora_local():
+    return datetime.datetime.now(_TZ) if _TZ else datetime.datetime.now()
+
+
+def silencio_activo(p):
+    if not p.get("silencio", True):
+        return False
+    h = ahora_local().hour
+    return h >= 23 or h < 8
+
+
+def verificar_chollazo(o, desc):
+    """Contrasta un descuentazo con los precios reales de la página de la oferta.
+
+    Devuelve (descuento_a_usar, precio_a_usar, es_chollazo_confirmado).
+    Si la página no da precios, no hay prueba en contra y se acepta el del feed.
+    """
+    vd, va = descuento_desde_pagina(o)
+    if vd is None:
+        return desc, None, True
+    if vd >= UMBRAL_CHOLLAZOS:
+        return vd, va, True
+    if desc - vd >= 15:
+        print(f"Descuento inflado en «{o['titulo'][:60]}»: feed {desc}% vs página {vd}%")
+        return vd, va, False
+    return vd, va, False
+
+
+def registrar_resumen(estado, o, desc, precio):
+    hoy = ahora_local().date().isoformat()
+    if estado.get("del_dia_fecha") != hoy:
+        estado["del_dia"], estado["del_dia_fecha"] = [], hoy
+    estado["del_dia"].append({"t": o["titulo"][:150], "d": desc, "p": precio,
+                               "u": enlaces(o)[0]})
+    estado["del_dia"] = sorted(estado["del_dia"],
+                               key=lambda x: (x["d"] is None, -(x["d"] or 0)))[:20]
+
+
+def quiza_resumen_diario(estado):
+    p = preferencias(estado)
+    if not p.get("resumen", True):
+        return False
+    ahora = ahora_local()
+    hoy = ahora.date().isoformat()
+    if ahora.hour < 21 or estado.get("ultimo_resumen") == hoy:
+        return False
+    estado["ultimo_resumen"] = hoy
+    items = estado.get("del_dia", []) if estado.get("del_dia_fecha") == hoy else []
+    estado["del_dia"] = []
+    if not items:
+        return True
+    e = html.escape
+    lineas = ["📋 <b>Lo mejor de hoy</b>"]
+    for x in items[:5]:
+        d = f"-{x['d']:.0f}% · " if x.get("d") is not None else ""
+        pr = f" · {euros(x['p'])}" if x.get("p") is not None else ""
+        lineas.append(f'🔥 {d}<a href="{x["u"]}">{e(x["t"])}</a>{pr}')
+    telegram("\n".join(lineas))
+    return True
+
+
 # --------------------------------- Main ----------------------------------
 def es_de_tienda(o):
     base = f"{o['tienda']} {o['titulo']} {o['link']}"
@@ -1138,9 +1324,43 @@ def es_de_tienda(o):
     return TIENDA in base.lower()
 
 
-def excluido(o):
+def excluido(o, estado=None):
     t = o["titulo"].lower()
-    return any(p in t for p in EXCLUIR)
+    palabras = list(EXCLUIR)
+    if estado:
+        palabras += [x.lower() for x in estado.get("excluidas", [])]
+    return any(pal in t for pal in palabras)
+
+
+def texto_excluidas(estado):
+    excluidas = estado.get("excluidas", [])
+    if not excluidas:
+        return ("🚫 <b>No has excluido ninguna palabra.</b>\n"
+                "Escribe /excluir seguido de una palabra, por ejemplo <i>/excluir fundas</i>, "
+                "y nunca te avisaré de ofertas que la lleven en el título.")
+    lineas = [f"🚫 <b>Palabras excluidas ({len(excluidas)})</b>"]
+    lineas += [f"{i}. {html.escape(x)}" for i, x in enumerate(excluidas, 1)]
+    lineas.append("\n<i>Toca ❌ para quitar una exclusión.</i>")
+    return "\n".join(lineas)
+
+
+def enviar_excluidas(estado):
+    filas = [[{"text": f"❌ {i}. {x[:30]}", "callback_data": f"e:{i - 1}"}]
+             for i, x in enumerate(estado.get("excluidas", []), 1)]
+    telegram(texto_excluidas(estado),
+             reply_markup={"inline_keyboard": filas}, disable_web_page_preview="true")
+
+
+def excluir_palabra(estado, palabra):
+    palabra = " ".join(palabra.split())[:40]
+    excluidas = estado.setdefault("excluidas", [])
+    if any(x.lower() == palabra.lower() for x in excluidas):
+        telegram(f"🚫 Ya tenías excluido <b>{html.escape(palabra)}</b>.")
+        return
+    excluidas.append(palabra)
+    telegram(f"🚫 <b>Excluido «{html.escape(palabra)}»</b>\n"
+             "No te avisaré de ofertas que lo lleven en el título.\n"
+             "Para ver o quitar exclusiones: /excluir")
 
 
 def leer_ofertas():
@@ -1162,7 +1382,7 @@ def diagnostico(estado):
         telegram("⚠️ <b>No he podido leer las ofertas.</b>\n"
                  + html.escape("\n".join(errores))[:900])
         return
-    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o)]
+    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o, estado)]
     apps = [o for o in ofertas if es_app_ios(o) and es_gratis(o)]
     res = analizar(de_tienda)
     con_desc = sorted([r for r in res if r[1] is not None], key=lambda r: r[1], reverse=True)
@@ -1210,7 +1430,7 @@ def listar_ofertas(estado, todas=False):
     p = preferencias(estado)
     telegram("⏳ Buscando las ofertas de Amazon de ahora mismo…")
     ofertas, errores = leer_ofertas()
-    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o)]
+    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o, estado)]
     if not de_tienda:
         telegram("No hay ofertas de Amazon publicadas en este momento." if ofertas else
                  "⚠️ No he podido leer las ofertas ahora mismo. Prueba en unos minutos.")
@@ -1260,8 +1480,9 @@ def revisar_ofertas(estado):
         telegram("✅ Vuelvo a leer ofertas con normalidad.")
         estado["fallando"] = False
     fallidas = set()   # ids cuyo aviso no salió: no se marcan como vistas
+    retenidas = set()  # ids en espera por horas de silencio: tampoco se marcan
 
-    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o)]
+    de_tienda = [o for o in ofertas if es_de_tienda(o) and not excluido(o, estado)]
     apps = [o for o in ofertas if es_app_ios(o) and es_gratis(o)]
     try:
         actualizar_muro(de_tienda, apps)
@@ -1281,21 +1502,48 @@ def revisar_ofertas(estado):
             print("Error comprobando productos seguidos en Chollometro:", ex)
         if not p["chollazos"]:
             nuevas = [o for o in nuevas if p["categorias"].get(categoria_de(o), True)]
-        vigiladas = estado.get("vigiladas", [])
+        vigiladas = vigiladas_norm(estado)
+        silencio = silencio_activo(p)
         for o, d, a in analizar(nuevas):
             cat = categoria_de(o)
-            palabra = next((v for v in vigiladas if coincide_palabra(v, o)), None)
-            if d is not None and p["chollazos"] and d >= UMBRAL_CHOLLAZOS:
-                if not avisar_oferta(o, d, a, cat, chollazo=True):
-                    fallidas.add(o["id"])
-            elif d is not None and p["categorias"].get(cat, True) and d >= p["umbral"]:
-                if not avisar_oferta(o, d, a, cat):
-                    fallidas.add(o["id"])
-            elif palabra:
-                # Alerta por palabra: avisa aunque no llegue al umbral ni sea
-                # de un departamento marcado, y sin duplicar si ya salió arriba.
-                if not avisar_oferta_palabra(o, d, a, cat, palabra):
-                    fallidas.add(o["id"])
+            palabra = next((v["q"] for v in vigiladas
+                            if coincide_palabra(v["q"], o)
+                            and not (v.get("max") and a is not None and a > v["max"])
+                            and not (v.get("max") and a is None and o["precio"] is not None
+                                     and o["precio"] > v["max"])), None)
+            es_candidato_chollazo = (d is not None and p["chollazos"]
+                                     and d >= UMBRAL_CHOLLAZOS)
+            # En horas de silencio solo pasan los (posibles) chollazos; el resto
+            # no se marca como visto y se avisará cuando termine el silencio.
+            if silencio and not es_candidato_chollazo:
+                if palabra or (d is not None and p["categorias"].get(cat, True)
+                               and d >= p["umbral"]):
+                    retenidas.add(o["id"])
+                continue
+            avisado = False
+            if es_candidato_chollazo:
+                dv, av, confirmado = verificar_chollazo(o, d)
+                if confirmado:
+                    avisado = True
+                    if avisar_oferta(o, dv, av if av is not None else a, cat, chollazo=True):
+                        registrar_resumen(estado, o, dv, av if av is not None else a)
+                    else:
+                        fallidas.add(o["id"])
+                else:
+                    d, a = dv, (av if av is not None else a)  # sigue como oferta normal
+            if not avisado:
+                if d is not None and p["categorias"].get(cat, True) and d >= p["umbral"]:
+                    if avisar_oferta(o, d, a, cat):
+                        registrar_resumen(estado, o, d, a)
+                    else:
+                        fallidas.add(o["id"])
+                elif palabra:
+                    # Alerta por palabra: avisa aunque no llegue al umbral ni sea
+                    # de un departamento marcado, y sin duplicar si ya salió arriba.
+                    if avisar_oferta_palabra(o, d, a, cat, palabra):
+                        registrar_resumen(estado, o, d, a)
+                    else:
+                        fallidas.add(o["id"])
         if p["apps_ios"]:
             for o in apps:
                 if o["id"] not in vistos:
@@ -1303,11 +1551,13 @@ def revisar_ofertas(estado):
                         fallidas.add(o["id"])
 
     for o in ofertas:
-        if o["id"] not in vistos and o["id"] not in fallidas:
+        if o["id"] not in vistos and o["id"] not in fallidas and o["id"] not in retenidas:
             estado["vistos"].append(o["id"])
             vistos.add(o["id"])
     if fallidas:
         print(f"{len(fallidas)} aviso(s) no se pudieron enviar; se reintentarán.")
+    if retenidas:
+        print(f"{len(retenidas)} aviso(s) en espera por horas de silencio.")
 
 
 # --------------------------- GitHub (estado y relanzar) -------------------
@@ -1330,6 +1580,8 @@ def git_guardar():
         git("add", respaldo.name)   # que el respaldo también sobreviva entre tandas
     if MURO.exists():
         git("add", "ofertas.json")
+    if HISTORIAL.exists():
+        git("add", "historial.json")
     if git("diff", "--staged", "--quiet").returncode == 0:
         return
     git("commit", "-q", "-m", "Actualiza estado")
@@ -1396,7 +1648,14 @@ def main():
                 print("Error comprobando precios:", ex)
             guardar_estado(estado)
             ultimo_feed = time.time()
-        if ahora - ultimo_guardado >= 900:
+        try:
+            if quiza_resumen_diario(estado):
+                guardar_estado(estado)
+        except Exception as ex:
+            print("Error en el resumen diario:", ex)
+        if ahora - ultimo_guardado >= 6 * 3600:
+            # Red de seguridad: el estado se sube al empezar, al terminar y
+            # cuando cambian preferencias/seguidos/vigiladas, no cada 15 min.
             git_guardar()
             ultimo_guardado = time.time()
         if ahora - ultima_comprobacion >= 600:
