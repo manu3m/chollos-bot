@@ -1,10 +1,5 @@
 {
 "vistos": [
-"https://www.chollometro.com/ofertas/tocol-funda-para-iphone-15-61-compatible-con-magsafe-naranja-2128082",
-"https://www.chollometro.com/ofertas/4-piezas-juego-bloques-construccion-con-diseno-noel-navidad-construccion-2128089",
-"https://www.chollometro.com/ofertas/magic-the-gathering-secrets-of-strixhaven-premium-art-sleeves-2128087",
-"https://www.chollometro.com/ofertas/hyperx-cloud-flight-2-auriculares-gaming-inalambricos-con-iluminacion-rgb-2128088",
-"https://www.chollometro.com/ofertas/tailandia-360-winter-13-dias-bangkok-chiang-mai-y-en-barco-por-las-islas-phi-phi-25-de-marzo-al-6-de-abril-de-2027-2128091",
 "https://www.chollometro.com/ofertas/monitor-gaming-hyperx-omen-32q-g3-de-315-pulgadas-qhd-200-hz-2128085",
 "https://www.chollometro.com/ofertas/fractal-design-epoch-white-tg-rgb-clear-tint-caja-atx-3-ventiladores-120mm-cristal-templado-filtro-anti-polvo-usb-30-usb-c-blanca-2128086",
 "https://www.chollometro.com/ofertas/dragon-ball-z-kai-blu-ray-box-3-eps-36-a-54-2128092",
@@ -2999,7 +2994,12 @@
 "https://www.chollometro.com/ofertas/eneba-cupon-del-15-para-cualquier-juego-o-dlc-2132047",
 "https://www.chollometro.com/ofertas/stor-botella-deportiva-patrulla-canina-con-pajita-y-asa-410ml-infantil-para-colegio-deporte-y-excursiones-2132046",
 "https://www.chollometro.com/ofertas/dora-la-exploradora-reloj-educativo-bilingue-con-luz-y-sonidos-vtech-2132044",
-"https://www.chollometro.com/ofertas/chloe-le-nectar-parfum-mujer-30-ml-con-cupon-5drn-2132049"
+"https://www.chollometro.com/ofertas/chloe-le-nectar-parfum-mujer-30-ml-con-cupon-5drn-2132049",
+"https://www.chollometro.com/ofertas/delonghi-dinamica-plus-ecam38270b-maquina-automatica-de-cafe-en-grano-2132054",
+"https://www.chollometro.com/ofertas/loewe-7-cobalt-estuche-2132053",
+"https://www.chollometro.com/ofertas/thermalright-tr-trofeo-vision-lcd-negro-174-cm-686-de-pantalla-lcd-a-todo-color-resolucion-1280-x-480-con-pantalla-magnetica-negro-2132052",
+"https://www.chollometro.com/ofertas/amazfit-t-rex-3-pro-reloj-inteligente-deportivo-para-hombre-pantalla-amoled-de-zafiro-2132051",
+"https://www.chollometro.com/ofertas/pop-funko-super-jujutsu-kaisen-mahoraga-merchandising-oficial-de-anime-2132050"
 ],
 "fallando": false,
 "iniciado": true,
@@ -3033,9 +3033,9 @@
 "objetivo": 1070.0,
 "minimo": 6.59,
 "ultimo": 13.21,
-"revisado": 1798293266.7418692,
+"revisado": 1798336495.8739495,
 "avisado": 6.59,
-"fallos": 1
+"fallos": 2
 }
 },
 "vigiladas": [],
